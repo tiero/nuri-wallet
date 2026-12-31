@@ -70,7 +70,6 @@ export const FILE_EMOJI: Record<string, string> = {
   "screens/wallet/modals/WalletSendStablecoinModal.tsx": "💸",
   "services/swapkit/StableToBtcSwapService.ts": "🔀",
   "services/swapkit/SwapKitCardTopupService.ts": "🥞",
-  "services/arkadeExchange/ArkadeExchangeClient.ts": "🌉",
   "services/arkadeExchange/ArkadeExchangeSwap.ts": "💱",
   "services/arkadeExchange/ArkadeExchangeTracker.ts": "⏱️",
 };

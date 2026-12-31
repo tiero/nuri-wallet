@@ -7,7 +7,7 @@ import {
   ArkadeExchangeError,
   getArkadeExchangePayment,
   isArkadeExchangeTerminal,
-} from "./ArkadeExchangeClient";
+} from "./ArkadeExchangeSwap";
 import {
   type ArkadeExchangeStoredPayment,
   listArkadeExchangePayments,

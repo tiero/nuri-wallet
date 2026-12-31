@@ -4,6 +4,10 @@
 // LNURL, never an onchain address or an Arkade address. Quotes are created on the server in
 // `review` and expire; confirming locks `pay_to` (a BOLT11 invoice, or a Base
 // deposit address) and the wallet then pays that instruction itself.
+//
+// HTTP and amount parsing live here so a payment change stays in one place.
+// The store and tracker stay separate: they outlive a single quote.
+import { ARKADE_EXCHANGE_BASE_URL } from "../../config/endpoints";
 import { BASE_USDC } from "../../config/network";
 import { isValidBitcoinAddressMainnet } from "../../lib/bitcoin/address";
 import { getEthereumAddress } from "../../lib/secureKeyStorage";
@@ -16,27 +20,19 @@ import {
 } from "../arkade/ArkadeLnurlService";
 import { sendTokenOnBase } from "../base/BaseTokenTransferService";
 import {
+  OUTGOING_ARKADE_SEND_HOLD_TTL_MS,
+  bitcoinBalanceStore,
+} from "../bitcoin/BitcoinBalanceStore";
+import {
   isLightningAddress,
   isLnurlPaymentInput,
 } from "../bitcoin/LnurlService";
 import { ownBitcoinDestinations } from "../bitcoin/ownDestinations";
 import { finishInFlight, startSwapInFlight } from "../money/announce";
+import { BTC_ARKADE_ASSET } from "../swapkit/SwapKitStableAssets";
 import type { V2CommitConsent } from "../swapkit/SwapKitV2CommitFlow";
 import { applyV2TerminalBalances } from "../swapkit/SwapKitV2MoveAccounting";
 import { noteV2MovePaid, noteV2MoveStatus } from "../swapkit/SwapKitV2MoveStatus";
-import {
-  bridgeExpiryMs,
-  parseBridgeSats,
-  parseBridgeUsdc,
-  usdcToMicroUnits,
-} from "./ArkadeExchangeAmounts";
-import {
-  type ArkadeExchangePayment,
-  confirmArkadeExchangePayment,
-  createArkadeExchangePayment,
-  getArkadeExchangeLimits,
-  getArkadeExchangePayment,
-} from "./ArkadeExchangeClient";
 import {
   patchArkadeExchangePayment,
   upsertArkadeExchangePayment,
@@ -44,6 +40,166 @@ import {
 import { startArkadeExchangeTracking } from "./ArkadeExchangeTracker";
 
 export const ARKADE_EXCHANGE_PROVIDER = "arkade-exchange";
+
+export type ArkadeExchangeDirection = "btc_to_usdc" | "usdc_to_btc";
+
+export type ArkadeExchangeStatus =
+  | "review"
+  | "waiting"
+  | "sending"
+  | "delivered"
+  | "refunded"
+  | "expired"
+  | "unavailable";
+
+export type ArkadeExchangeLimits = {
+  min_usdc: string;
+  max_usdc: string;
+  min_sats: string | null;
+  max_sats: string | null;
+  quote_ttl_seconds: number;
+  btc_usd: number | null;
+};
+
+export type ArkadeExchangePayment = {
+  id: string;
+  direction: ArkadeExchangeDirection;
+  status: ArkadeExchangeStatus;
+  status_url?: string | null;
+  expires_at?: number | null;
+  expires_in_seconds?: number | null;
+  pay_to?: string | null;
+  pay_amount?: string | null;
+  refund?: string | null;
+  recipient?: string | null;
+  you_send?: string | null;
+  recipient_gets?: string | null;
+  minimum_received?: string | null;
+  fee?: string | null;
+  gas_note?: string | null;
+  amount_sats?: string | null;
+  amount_usdc?: string | null;
+};
+
+export class ArkadeExchangeError extends Error {
+  status: number;
+  constructor(message: string, status: number) {
+    super(message);
+    this.name = "ArkadeExchangeError";
+    this.status = status;
+  }
+}
+
+// Bridge amounts are decimal integer strings: sats, or USDC units with 6 decimals.
+// Display strings such as "0.00025 BTC · 25,000 sats" are not payment amounts.
+const INTEGER = /^[0-9]+$/;
+
+const positiveInt = (raw: unknown): number | null => {
+  const text = String(raw ?? "").trim();
+  if (!INTEGER.test(text)) return null;
+  const value = Number(text);
+  return Number.isSafeInteger(value) && value > 0 ? value : null;
+};
+
+/** Integer sats from `amount_sats` or `min_sats` / `max_sats`. */
+export function parseBridgeSats(raw: unknown): number | null {
+  return positiveInt(raw);
+}
+
+/** Whole USDC from a micro-unit integer string such as `amount_usdc` or `min_usdc`. */
+export function parseBridgeUsdc(raw: unknown): number | null {
+  const units = positiveInt(raw);
+  return units == null ? null : units / 1e6;
+}
+
+/** USDC display amount → integer micro-units the create-quote body expects. */
+export function usdcToMicroUnits(amount: number): string {
+  if (!Number.isFinite(amount) || amount <= 0) throw new Error("Enter a positive USDC amount.");
+  return String(Math.round(amount * 1e6));
+}
+
+/** Epoch ms. The live API sends milliseconds; values below 1e12 are seconds. */
+export function bridgeExpiryMs(raw: unknown): number | null {
+  const n = Number(raw);
+  if (!Number.isFinite(n) || n <= 0) return null;
+  return n < 1e12 ? n * 1000 : n;
+}
+
+const asRecord = (value: unknown): Record<string, unknown> =>
+  value && typeof value === "object" ? (value as Record<string, unknown>) : {};
+
+async function request<T>(path: string, init?: RequestInit): Promise<T> {
+  let response: Response;
+  try {
+    response = await fetch(`${ARKADE_EXCHANGE_BASE_URL}${path}`, {
+      ...init,
+      headers: {
+        ...(init?.body ? { "content-type": "application/json" } : {}),
+        ...(init?.headers ?? {}),
+      },
+    });
+  } catch {
+    throw new ArkadeExchangeError("Could not reach Arkade Exchange.", 0);
+  }
+  const body = asRecord(await response.json().catch(() => ({})));
+  if (!response.ok) {
+    const message = String(
+      body.message ||
+        body.error ||
+        `Arkade Exchange returned ${response.status}.`,
+    );
+    throw new ArkadeExchangeError(message, response.status);
+  }
+  return body as T;
+}
+
+export async function getArkadeExchangeLimits(): Promise<ArkadeExchangeLimits> {
+  return request<ArkadeExchangeLimits>("/v1/payments/limits");
+}
+
+export async function createArkadeExchangePayment(body: {
+  direction: ArkadeExchangeDirection;
+  amount_sats?: string;
+  amount_usdc?: string;
+  recipient: string;
+  refund: string;
+}): Promise<ArkadeExchangePayment> {
+  return request<ArkadeExchangePayment>("/v1/payments", {
+    method: "POST",
+    body: JSON.stringify(body),
+  });
+}
+
+export async function confirmArkadeExchangePayment(
+  id: string,
+): Promise<ArkadeExchangePayment> {
+  return request<ArkadeExchangePayment>(`/v1/payments/${encodeURIComponent(id)}/confirm`, {
+    method: "POST",
+  });
+}
+
+export async function getArkadeExchangePayment(
+  id: string,
+): Promise<ArkadeExchangePayment> {
+  return request<ArkadeExchangePayment>(
+    `/v1/payments/${encodeURIComponent(id)}`,
+  );
+}
+
+export function isArkadeExchangeTerminal(
+  status: string | null | undefined,
+): boolean {
+  return (
+    status === "delivered" || status === "refunded" || status === "expired"
+  );
+}
+
+function quoteHasExpired(payment: ArkadeExchangePayment): boolean {
+  return (
+    payment.status === "expired" ||
+    (bridgeExpiryMs(payment.expires_at) ?? Number.POSITIVE_INFINITY) < Date.now()
+  );
+}
 
 export type ArkadeExchangeQuoteDetail = {
   via: "arkade-exchange";
@@ -248,7 +404,6 @@ export async function quoteArkadeExchangeUsdcToBtc(args: {
 
 async function waitForConsent(
   consent: V2CommitConsent | undefined,
-  paymentId: string,
 ): Promise<void> {
   if (!consent) return;
   if (consent.abandoned?.())
@@ -268,9 +423,13 @@ export async function executeArkadeExchangeQuote(args: {
 }): Promise<{ orderId: string; txHash: string | null; sentAmount: number }> {
   const { detail } = args;
   // The review tap is the confirmation. Nothing is announced, held, or paid
-  // before it. The sheet hands off at onConfirmed, which must happen before
-  // the payment so the balance hold is armed first.
-  await waitForConsent(args.consent, detail.paymentId);
+  // before it. Expiry is checked before the handoff so an expired quote
+  // re-prices on the sheet instead of failing a move the user already left.
+  await waitForConsent(args.consent);
+  const preview = await getArkadeExchangePayment(detail.paymentId);
+  if (quoteHasExpired(preview)) {
+    throw new Error("This quote has expired. Check the price again.");
+  }
   args.consent?.onConfirmed?.(detail.paymentId);
   args.onOrderId?.(detail.paymentId);
 
@@ -307,10 +466,7 @@ export async function executeArkadeExchangeQuote(args: {
 
   try {
     const live = await getArkadeExchangePayment(detail.paymentId);
-    if (
-      live.status === "expired" ||
-      (bridgeExpiryMs(live.expires_at) ?? Number.POSITIVE_INFINITY) < Date.now()
-    ) {
+    if (quoteHasExpired(live)) {
       throw new Error("This quote has expired. Check the price again.");
     }
 
@@ -320,6 +476,22 @@ export async function executeArkadeExchangeQuote(args: {
     const payTo = String(confirmed.pay_to || "").trim();
     if (!payTo) throw new Error("Arkade Exchange did not return payment instructions.");
     const confirmedAmounts = amountsOf(confirmed, detail.direction);
+
+    // Confirm can lock a higher amount_sats than the review held. Re-arm the
+    // outgoing hold before paying, or a balance that matched the quote cannot
+    // cover the invoice.
+    if (
+      detail.direction === "btc_to_usdc" &&
+      confirmedAmounts.sendAmount > detail.sendAmount
+    ) {
+      bitcoinBalanceStore.holdArkadeOutgoingBalance(
+        "move_swap",
+        confirmedAmounts.sendAmount,
+        args.from === BTC_ARKADE_ASSET
+          ? OUTGOING_ARKADE_SEND_HOLD_TTL_MS
+          : undefined,
+      );
+    }
 
     await upsertArkadeExchangePayment({
       id: detail.paymentId,

@@ -29,6 +29,15 @@ import {
   sendSettleStable,
   type SwapKitStableToken,
 } from "./SwapKitStableAssets";
+import {
+  ARKADE_EXCHANGE_PROVIDER,
+  arkadeExchangeAmountBounds,
+  executeArkadeExchangeQuote,
+  isArkadeExchangeDetail,
+  quoteArkadeExchangeBtcToUsdc,
+  quoteArkadeExchangeUsdcToBtc,
+  usdcToBtcUsesArkadeExchange,
+} from "../arkadeExchange/ArkadeExchangeSwap";
 
 /**
  * ONE way to run a SwapKit swap, whatever the pair.
@@ -323,6 +332,37 @@ const stableToBtcEngine: SwapEngine = {
     // of them — which is paying real money to a wallet the user did not choose.
     const settleTarget = request.settleTarget?.trim() || "";
     if (!settleTarget) throw new Error("A Bitcoin destination is required.");
+    if (fromAsset === "USDC_BASE" && (await usdcToBtcUsesArkadeExchange(settleTarget))) {
+        const priced = await quoteArkadeExchangeUsdcToBtc({
+          usdc: request.amount,
+          settleTarget,
+          ...(request.destination === "external" ? { destination: "external" as const } : {}),
+          ...(request.exactReceive !== undefined ? { exactReceiveSats: request.exactReceive } : {}),
+        });
+        return [
+          {
+            id: `arkade-exchange:${priced.paymentId}`,
+            engine: "stable-to-btc" as const,
+            from: fromAsset,
+            to: request.to,
+            sendAmount: priced.sendAmount,
+            sendSymbol: symbolOf(fromAsset),
+            receiveAmount: priced.receiveAmount,
+            receiveSymbol: symbolOf(request.to),
+            rate: priced.sendAmount > 0 ? priced.receiveAmount / priced.sendAmount : 0,
+            provider: ARKADE_EXCHANGE_PROVIDER,
+            providers: [ARKADE_EXCHANGE_PROVIDER],
+            path: [fromAsset, BTC_LIGHTNING_ASSET, request.to],
+            executable: true,
+            requirements: [
+              { field: "settleTarget", required: true, asset: request.to },
+            ] as const,
+            expiresAt: priced.expiresAt,
+            ...(request.destination === "external" ? { destination: "external" as const } : {}),
+            detail: priced.detail,
+          },
+        ];
+    }
     const priceDestination = async (destination: {
       to: SwapAssetId;
       settleTarget: string;
@@ -402,6 +442,22 @@ const stableToBtcEngine: SwapEngine = {
     return priceDestination({ to: request.to, settleTarget });
   },
   async execute(quote, options) {
+    if (isArkadeExchangeDetail(quote.detail)) {
+      const result = await executeArkadeExchangeQuote({
+        detail: quote.detail,
+        from: quote.from,
+        to: quote.to,
+        ...(options.onStatus ? { onStatus: options.onStatus } : {}),
+        ...(options.onOrderId ? { onOrderId: options.onOrderId } : {}),
+        ...(options.consent ? { consent: options.consent } : {}),
+      });
+      return {
+        orderId: result.orderId,
+        txHash: result.txHash,
+        sentAmount: result.sentAmount,
+        quotedReceive: quote.receiveAmount,
+      };
+    }
     const detail = quote.detail as StableToBtcDetail;
     const settleTarget = detail.settleTarget?.trim() || "";
     if (!settleTarget) throw new Error("A Bitcoin destination is required.");
@@ -511,6 +567,39 @@ const btcToStableEngine: SwapEngine = {
     ) {
       throw new Error("Card account changed. Open the move again.");
     }
+    // Lightning ↔ Base USDC is Arkade Exchange. The on-chain wallet cannot pay
+    // a Lightning invoice, so that rail stays on SwapKit.
+    if (toStable === "USDC_BASE" && sendSource !== "onchain") {
+        const priced = await quoteArkadeExchangeBtcToUsdc({
+          sats: request.amount,
+          settleTarget,
+          destination,
+          sendSource,
+          ...(request.exactReceive !== undefined ? { exactReceive: request.exactReceive } : {}),
+        });
+        return [
+          {
+            id: `arkade-exchange:${priced.paymentId}`,
+            engine: "btc-to-stable" as const,
+            from: request.from,
+            to: request.to,
+            sendAmount: priced.sendAmount,
+            sendSymbol: symbolOf(request.from),
+            receiveAmount: priced.receiveAmount,
+            receiveSymbol: symbolOf(request.to),
+            rate: priced.sendAmount > 0 ? priced.receiveAmount / priced.sendAmount : 0,
+            provider: ARKADE_EXCHANGE_PROVIDER,
+            providers: [ARKADE_EXCHANGE_PROVIDER],
+            path: [BTC_LIGHTNING_ASSET, request.to],
+            executable: true,
+            requirements: [] as const,
+            expiresAt: priced.expiresAt,
+            sendSource,
+            detail: priced.detail,
+            ...(destination === "card" || destination === "external" ? { destination } : {}),
+          },
+        ];
+    }
     // The refund address the quote binds MUST equal the one commit will use —
     // quoting with the EVM address and committing with the Bitcoin/Arkade one
     // is two different bound requests. Resolve each rail's own refund up front
@@ -608,6 +697,22 @@ const btcToStableEngine: SwapEngine = {
     return quotes;
   },
   async execute(quote, options) {
+    if (isArkadeExchangeDetail(quote.detail)) {
+      const result = await executeArkadeExchangeQuote({
+        detail: quote.detail,
+        from: quote.from,
+        to: quote.to,
+        ...(options.onStatus ? { onStatus: options.onStatus } : {}),
+        ...(options.onOrderId ? { onOrderId: options.onOrderId } : {}),
+        ...(options.consent ? { consent: options.consent } : {}),
+      });
+      return {
+        orderId: result.orderId,
+        txHash: result.txHash,
+        sentAmount: result.sentAmount,
+        quotedReceive: quote.receiveAmount,
+      };
+    }
     const detail = quote.detail as BtcToStableDetail;
     const owner = await paymentTimed("owner address", () => getEthereumAddress());
     if (!owner) throw new Error("Base wallet address not available.");
@@ -681,8 +786,9 @@ function engineFor(request: SwapQuoteRequest): SwapEngine {
 }
 
 /**
- * What this swap would pay out, best rate first. Creates nothing: a user may
- * quote as often as they like and leave nothing behind on the server.
+ * What this swap would pay out, best rate first. SwapKit quotes create nothing
+ * on the server. Arkade Exchange quotes are review-only payments that expire
+ * if they are never confirmed.
  *
  * An empty list means this pair has no route right now (or nothing worth
  * swapping at this amount) — not an error.
@@ -718,10 +824,16 @@ export async function quoteSwap(request: SwapQuoteRequest): Promise<SwapQuote[]>
  * known", which leaves the move exactly as it behaved before.
  */
 export async function swapAmountBounds(
-  request: Pick<SwapQuoteRequest, "from" | "to" | "sendSource">,
+  request: Pick<SwapQuoteRequest, "from" | "to" | "sendSource"> & { toRail?: string },
 ): Promise<SwapAmountBounds> {
   const engine = ENGINES.find((candidate) => candidate.supports(request as SwapQuoteRequest));
   if (!engine) return { min: null, max: null };
+  const from = request.from;
+  const to = request.to;
+  const arkadeUsdc =
+    (to === "USDC_BASE" && isBtc(from) && (request.sendSource ?? "arkade") !== "onchain") ||
+    (from === "USDC_BASE" && isBtc(to) && request.toRail !== "onchain");
+  if (arkadeUsdc) return arkadeExchangeAmountBounds(from);
   const pairs = engine.limitPairs(request as SwapQuoteRequest);
   const answers = await Promise.all(
     pairs.map(

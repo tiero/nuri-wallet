@@ -45,10 +45,11 @@ export const BASE_EURC = IS_MAINNET
     };
 
 // ── Base USDC ─────────────────────────────────────────────────────────
-// Circle's canonical USDC on Base mainnet. Only the SwapKit BTC↔EURC routes
-// touch it: they hop through USDC, so a leg that fails after the hub delivers
-// leaves USDC in the EOA. Mainnet-only — SwapKit routes do not exist on testnet
-// (see SWAPKIT_ENABLED), so there is no testnet counterpart to define.
+// Circle's canonical USDC on Base mainnet. Lightning ↔ USDC moves use Arkade
+// Exchange; SwapKit BTC↔EURC routes still hop through USDC, so a leg that fails
+// after the hub delivers leaves USDC in the EOA. Mainnet-only — SwapKit routes
+// do not exist on testnet (see SWAPKIT_ENABLED), so there is no testnet
+// counterpart to define.
 export const BASE_USDC = {
   address: "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913" as `0x${string}`,
   decimals: 6,

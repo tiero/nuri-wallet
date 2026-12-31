@@ -738,6 +738,7 @@ const MoveSheet: React.FC<Props> = ({
     from: priced ? from?.asset : undefined,
     to: priced ? to?.asset : undefined,
     sendSource: from?.sendSource,
+    toRail: to?.key,
   });
   // A transfer has no quote, but arkade -> onchain carries the offboard floor.
   const boundBlock = swapBoundBlock(

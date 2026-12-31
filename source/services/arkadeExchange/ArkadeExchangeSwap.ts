@@ -1,9 +1,9 @@
 // Bitcoin Lightning ↔ Base USDC through https://arkade.exchange.
 //
 // The bridge only speaks Lightning on the Bitcoin side: a Lightning Address or
-// LNURL, never an on-chain or Ark address. Quotes are created on the server in
-// `review` and expire; confirming locks `pay_to` (an LNURL, or a Base deposit
-// address) and the wallet then pays that instruction itself.
+// LNURL, never an onchain address or an Arkade address. Quotes are created on the server in
+// `review` and expire; confirming locks `pay_to` (a BOLT11 invoice, or a Base
+// deposit address) and the wallet then pays that instruction itself.
 import { BASE_USDC } from "../../config/network";
 import { isValidBitcoinAddressMainnet } from "../../lib/bitcoin/address";
 import { getEthereumAddress } from "../../lib/secureKeyStorage";
@@ -20,9 +20,10 @@ import {
   isLnurlPaymentInput,
 } from "../bitcoin/LnurlService";
 import { ownBitcoinDestinations } from "../bitcoin/ownDestinations";
-import { startSwapInFlight } from "../money/announce";
+import { finishInFlight, startSwapInFlight } from "../money/announce";
 import type { V2CommitConsent } from "../swapkit/SwapKitV2CommitFlow";
-import { noteV2MovePaid } from "../swapkit/SwapKitV2MoveStatus";
+import { applyV2TerminalBalances } from "../swapkit/SwapKitV2MoveAccounting";
+import { noteV2MovePaid, noteV2MoveStatus } from "../swapkit/SwapKitV2MoveStatus";
 import {
   bridgeExpiryMs,
   parseBridgeSats,
@@ -33,7 +34,6 @@ import {
   type ArkadeExchangePayment,
   confirmArkadeExchangePayment,
   createArkadeExchangePayment,
-  getArkadeExchangeAvailability,
   getArkadeExchangeLimits,
   getArkadeExchangePayment,
 } from "./ArkadeExchangeClient";
@@ -85,33 +85,14 @@ function amountsOf(
   payment: ArkadeExchangePayment,
   direction: "btc_to_usdc" | "usdc_to_btc",
 ): { sendAmount: number; receiveAmount: number } {
-  const send =
-    direction === "btc_to_usdc"
-      ? (parseBridgeSats(payment.you_send) ??
-        parseBridgeSats(payment.amount_sats) ??
-        parseBridgeSats(payment.pay_amount))
-      : (parseBridgeUsdc(payment.you_send) ??
-        parseBridgeUsdc(payment.amount_usdc) ??
-        parseBridgeUsdc(payment.pay_amount));
-  const receive =
-    direction === "btc_to_usdc"
-      ? (parseBridgeUsdc(payment.recipient_gets) ??
-        parseBridgeUsdc(payment.minimum_received))
-      : (parseBridgeSats(payment.recipient_gets) ??
-        parseBridgeSats(payment.minimum_received));
-  if (send == null || receive == null) {
+  const sats = parseBridgeSats(payment.amount_sats);
+  const usdc = parseBridgeUsdc(payment.amount_usdc);
+  if (sats == null || usdc == null) {
     throw new Error("Arkade Exchange returned a quote without amounts.");
   }
-  return { sendAmount: send, receiveAmount: receive };
-}
-
-async function ensureAvailable(): Promise<void> {
-  const availability = await getArkadeExchangeAvailability().catch(() => ({
-    available: false,
-  }));
-  if (!availability.available) {
-    throw new Error("Arkade Exchange is unavailable right now.");
-  }
+  return direction === "btc_to_usdc"
+    ? { sendAmount: sats, receiveAmount: usdc }
+    : { sendAmount: usdc, receiveAmount: sats };
 }
 
 async function createQuote(args: {
@@ -121,7 +102,6 @@ async function createQuote(args: {
   recipient: string;
   refund: string;
 }): Promise<ArkadeExchangePayment> {
-  await ensureAvailable();
   return createArkadeExchangePayment({
     direction: args.direction,
     recipient: args.recipient,
@@ -163,42 +143,22 @@ export async function arkadeExchangeAmountBounds(from: string): Promise<{
   }
 }
 
-async function priceExact(args: {
+async function priceQuote(args: {
   direction: "btc_to_usdc" | "usdc_to_btc";
   deposit: number;
   exactReceive?: number;
   recipient: string;
   refund: string;
 }): Promise<ArkadeExchangePayment> {
-  let deposit = args.deposit;
-  let payment = await createQuote({
+  const payment = await createQuote({
     direction: args.direction,
     recipient: args.recipient,
     refund: args.refund,
-    ...(args.direction === "btc_to_usdc"
-      ? { amountSats: deposit }
-      : { amountUsdc: deposit }),
+    ...(args.direction === "btc_to_usdc" ? { amountSats: args.deposit } : { amountUsdc: args.deposit }),
   });
   if (args.exactReceive === undefined) return payment;
-  for (let attempt = 0; attempt < 4; attempt += 1) {
-    const { receiveAmount } = amountsOf(payment, args.direction);
-    if (receiveAmount + 1e-9 >= args.exactReceive) return payment;
-    const scale = args.exactReceive / receiveAmount;
-    deposit =
-      args.direction === "btc_to_usdc"
-        ? Math.ceil(deposit * scale)
-        : deposit * scale;
-    payment = await createQuote({
-      direction: args.direction,
-      recipient: args.recipient,
-      refund: args.refund,
-      ...(args.direction === "btc_to_usdc"
-        ? { amountSats: deposit }
-        : { amountUsdc: deposit }),
-    });
-  }
-  const last = amountsOf(payment, args.direction);
-  if (last.receiveAmount + 1e-9 < args.exactReceive) {
+  const { receiveAmount } = amountsOf(payment, args.direction);
+  if (receiveAmount + 1e-9 < args.exactReceive) {
     throw new Error("Arkade Exchange cannot deliver the requested amount.");
   }
   return payment;
@@ -215,7 +175,7 @@ export async function quoteArkadeExchangeBtcToUsdc(args: {
   if (!isValidEvmAddress(recipient))
     throw new Error("A Base USDC address is required.");
   const refund = await ownLightningAddress();
-  const payment = await priceExact({
+  const payment = await priceQuote({
     direction: "btc_to_usdc",
     deposit: args.sats,
     recipient,
@@ -258,7 +218,7 @@ export async function quoteArkadeExchangeUsdcToBtc(args: {
   const owner = await getEthereumAddress();
   if (!owner || !isValidEvmAddress(owner))
     throw new Error("Base wallet address not available.");
-  const payment = await priceExact({
+  const payment = await priceQuote({
     direction: "usdc_to_btc",
     deposit: args.usdc,
     recipient,
@@ -296,7 +256,6 @@ async function waitForConsent(
   await consent.given();
   if (consent.abandoned?.())
     throw new Error("The review was closed before the payment started.");
-  consent.onConfirmed?.(paymentId);
 }
 
 export async function executeArkadeExchangeQuote(args: {
@@ -308,98 +267,129 @@ export async function executeArkadeExchangeQuote(args: {
   consent?: V2CommitConsent;
 }): Promise<{ orderId: string; txHash: string | null; sentAmount: number }> {
   const { detail } = args;
-  args.onOrderId?.(detail.paymentId);
+  // The review tap is the confirmation. Nothing is announced, held, or paid
+  // before it. The sheet hands off at onConfirmed, which must happen before
+  // the payment so the balance hold is armed first.
   await waitForConsent(args.consent, detail.paymentId);
+  args.consent?.onConfirmed?.(detail.paymentId);
+  args.onOrderId?.(detail.paymentId);
 
-  const live = await getArkadeExchangePayment(detail.paymentId);
-  if (
-    live.status === "expired" ||
-    (bridgeExpiryMs(live.expires_at) ?? Number.POSITIVE_INFINITY) < Date.now()
-  ) {
-    throw new Error("This quote has expired. Check the price again.");
-  }
+  const failHandoff = async (
+    error: unknown,
+  ): Promise<{ orderId: string; txHash: string | null; sentAmount: number }> => {
+    const live = await getArkadeExchangePayment(detail.paymentId).catch(() => null);
+    if (live && (live.status === "sending" || live.status === "delivered")) {
+      await patchArkadeExchangePayment(detail.paymentId, { paid: true, status: live.status });
+      noteV2MovePaid(detail.paymentId);
+      startArkadeExchangeTracking(detail.paymentId);
+      const amounts = amountsOf(live, detail.direction);
+      return { orderId: detail.paymentId, txHash: null, sentAmount: amounts.sendAmount };
+    }
+    noteV2MoveStatus({
+      orderId: detail.paymentId,
+      status: "FAILED",
+      from: args.from,
+      to: args.to,
+      failureReason: "The Arkade Exchange payment did not go through.",
+    });
+    applyV2TerminalBalances(
+      {
+        orderId: detail.paymentId,
+        from: args.from,
+        to: args.to,
+        ...(detail.destination === "card" ? { destination: "card" as const } : {}),
+      },
+      "FAILED",
+    );
+    await finishInFlight(detail.paymentId).catch(() => {});
+    throw error instanceof Error ? error : new Error(String(error));
+  };
 
-  args.onStatus?.("Confirming the Arkade Exchange quote");
-  const confirmed =
-    live.status === "review"
-      ? await confirmArkadeExchangePayment(detail.paymentId)
-      : live;
-  const payTo = String(confirmed.pay_to || "").trim();
-  if (!payTo)
-    throw new Error("Arkade Exchange did not return payment instructions.");
-
-  await upsertArkadeExchangePayment({
-    id: detail.paymentId,
-    direction: detail.direction,
-    from: args.from,
-    to: args.to,
-    sendAmount: detail.sendAmount,
-    receiveAmount: detail.receiveAmount,
-    settleTarget: detail.settleTarget,
-    ...(detail.destination === "card" || detail.destination === "external"
-      ? { destination: detail.destination }
-      : {}),
-    sendSource: detail.sendSource,
-    paid: false,
-    txHash: null,
-    status: confirmed.status,
-    createdAt: Date.now(),
-  });
-  await startSwapInFlight({
-    orderId: detail.paymentId,
-    from: args.from,
-    to: args.to,
-    sendAmount: detail.sendAmount,
-    receiveAmount: detail.receiveAmount,
-    settleTarget: detail.settleTarget,
-    own: {
-      ...(await ownBitcoinDestinations()),
-      evm: await getEthereumAddress(),
-      lightning: await ownLightningAddress().catch(() => null),
-    },
-    cardPocket: detail.destination === "card" ? "USD" : null,
-  }).catch(() => {});
-
-  let txHash: string | null = null;
   try {
+    const live = await getArkadeExchangePayment(detail.paymentId);
+    if (
+      live.status === "expired" ||
+      (bridgeExpiryMs(live.expires_at) ?? Number.POSITIVE_INFINITY) < Date.now()
+    ) {
+      throw new Error("This quote has expired. Check the price again.");
+    }
+
+    args.onStatus?.("Confirming the Arkade Exchange quote");
+    const confirmed =
+      live.status === "review" ? await confirmArkadeExchangePayment(detail.paymentId) : live;
+    const payTo = String(confirmed.pay_to || "").trim();
+    if (!payTo) throw new Error("Arkade Exchange did not return payment instructions.");
+    const confirmedAmounts = amountsOf(confirmed, detail.direction);
+
+    await upsertArkadeExchangePayment({
+      id: detail.paymentId,
+      direction: detail.direction,
+      from: args.from,
+      to: args.to,
+      sendAmount: confirmedAmounts.sendAmount,
+      receiveAmount: confirmedAmounts.receiveAmount,
+      settleTarget: detail.settleTarget,
+      ...(detail.destination === "card" || detail.destination === "external"
+        ? { destination: detail.destination }
+        : {}),
+      sendSource: detail.sendSource,
+      paid: false,
+      txHash: null,
+      status: confirmed.status,
+      createdAt: Date.now(),
+    });
+    await startSwapInFlight({
+      orderId: detail.paymentId,
+      from: args.from,
+      to: args.to,
+      sendAmount: confirmedAmounts.sendAmount,
+      receiveAmount: confirmedAmounts.receiveAmount,
+      settleTarget: detail.settleTarget,
+      own: {
+        ...(await ownBitcoinDestinations()),
+        evm: await getEthereumAddress(),
+        lightning: await ownLightningAddress().catch(() => null),
+      },
+      cardPocket: detail.destination === "card" ? "USD" : null,
+    }).catch(() => {});
+
+    let txHash: string | null = null;
     if (detail.direction === "btc_to_usdc") {
-      const sats = parseBridgeSats(confirmed.pay_amount) ?? detail.sendAmount;
       args.onStatus?.("Paying the Lightning invoice");
       const paid = await payArkadeLightningInvoice({
         invoice: payTo,
-        amountSats: sats,
+        amountSats: confirmedAmounts.sendAmount,
       });
       txHash = paid.paymentHash ?? null;
     } else {
       if (!isValidEvmAddress(payTo)) {
-        throw new Error(
-          "Arkade Exchange returned an invalid Base deposit address.",
-        );
+        throw new Error("Arkade Exchange returned an invalid Base deposit address.");
       }
-      const usdc = parseBridgeUsdc(confirmed.pay_amount) ?? detail.sendAmount;
       args.onStatus?.("Sending USDC on Base");
       const sent = await sendTokenOnBase({
         toAddress: payTo as `0x${string}`,
-        amount: usdc,
+        amount: confirmedAmounts.sendAmount,
         tokenAddress: BASE_USDC.address,
         tokenDecimals: BASE_USDC.decimals,
       });
       txHash = sent.hash;
     }
-  } catch (error) {
-    const wrapped = error instanceof Error ? error : new Error(String(error));
-    (wrapped as { postPayment?: boolean }).postPayment = false;
-    throw wrapped;
-  }
 
-  await patchArkadeExchangePayment(detail.paymentId, {
-    paid: true,
-    txHash,
-    status: "waiting",
-  });
-  noteV2MovePaid(detail.paymentId);
-  startArkadeExchangeTracking(detail.paymentId);
-  return { orderId: detail.paymentId, txHash, sentAmount: detail.sendAmount };
+    await patchArkadeExchangePayment(detail.paymentId, {
+      paid: true,
+      txHash,
+      status: "waiting",
+    });
+    noteV2MovePaid(detail.paymentId);
+    startArkadeExchangeTracking(detail.paymentId);
+    return {
+      orderId: detail.paymentId,
+      txHash,
+      sentAmount: confirmedAmounts.sendAmount,
+    };
+  } catch (error) {
+    return failHandoff(error);
+  }
 }
 
 export function isArkadeExchangeDetail(

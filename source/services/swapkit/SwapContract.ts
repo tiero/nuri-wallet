@@ -333,16 +333,12 @@ const stableToBtcEngine: SwapEngine = {
     const settleTarget = request.settleTarget?.trim() || "";
     if (!settleTarget) throw new Error("A Bitcoin destination is required.");
     if (fromAsset === "USDC_BASE" && (await usdcToBtcUsesArkadeExchange(settleTarget))) {
-      try {
         const priced = await quoteArkadeExchangeUsdcToBtc({
           usdc: request.amount,
           settleTarget,
           ...(request.destination === "external" ? { destination: "external" as const } : {}),
           ...(request.exactReceive !== undefined ? { exactReceiveSats: request.exactReceive } : {}),
         });
-        if (request.exactReceive !== undefined && priced.receiveAmount < request.exactReceive) {
-          return [];
-        }
         return [
           {
             id: `arkade-exchange:${priced.paymentId}`,
@@ -366,9 +362,6 @@ const stableToBtcEngine: SwapEngine = {
             detail: priced.detail,
           },
         ];
-      } catch {
-        return [];
-      }
     }
     const priceDestination = async (destination: {
       to: SwapAssetId;
@@ -577,7 +570,6 @@ const btcToStableEngine: SwapEngine = {
     // Lightning ↔ Base USDC is Arkade Exchange. The on-chain wallet cannot pay
     // a Lightning invoice, so that rail stays on SwapKit.
     if (toStable === "USDC_BASE" && sendSource !== "onchain") {
-      try {
         const priced = await quoteArkadeExchangeBtcToUsdc({
           sats: request.amount,
           settleTarget,
@@ -585,9 +577,6 @@ const btcToStableEngine: SwapEngine = {
           sendSource,
           ...(request.exactReceive !== undefined ? { exactReceive: request.exactReceive } : {}),
         });
-        if (request.exactReceive !== undefined && priced.receiveAmount + 1e-9 < request.exactReceive) {
-          return [];
-        }
         return [
           {
             id: `arkade-exchange:${priced.paymentId}`,
@@ -610,9 +599,6 @@ const btcToStableEngine: SwapEngine = {
             ...(destination === "card" || destination === "external" ? { destination } : {}),
           },
         ];
-      } catch {
-        return [];
-      }
     }
     // The refund address the quote binds MUST equal the one commit will use —
     // quoting with the EVM address and committing with the Bitcoin/Arkade one
@@ -838,7 +824,7 @@ export async function quoteSwap(request: SwapQuoteRequest): Promise<SwapQuote[]>
  * known", which leaves the move exactly as it behaved before.
  */
 export async function swapAmountBounds(
-  request: Pick<SwapQuoteRequest, "from" | "to" | "sendSource">,
+  request: Pick<SwapQuoteRequest, "from" | "to" | "sendSource"> & { toRail?: string },
 ): Promise<SwapAmountBounds> {
   const engine = ENGINES.find((candidate) => candidate.supports(request as SwapQuoteRequest));
   if (!engine) return { min: null, max: null };
@@ -846,7 +832,7 @@ export async function swapAmountBounds(
   const to = request.to;
   const arkadeUsdc =
     (to === "USDC_BASE" && isBtc(from) && (request.sendSource ?? "arkade") !== "onchain") ||
-    (from === "USDC_BASE" && isBtc(to));
+    (from === "USDC_BASE" && isBtc(to) && request.toRail !== "onchain");
   if (arkadeUsdc) return arkadeExchangeAmountBounds(from);
   const pairs = engine.limitPairs(request as SwapQuoteRequest);
   const answers = await Promise.all(

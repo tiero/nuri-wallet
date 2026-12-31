@@ -1,13 +1,10 @@
-// Poll Arkade Exchange payments until they settle, and keep the move pill,
+// Poll exchange payments until they settle, and keep the move pill,
 // in-flight rows and optimistic balances in step with the bridge.
 import { finishInFlight } from "../money/announce";
 import { applyV2TerminalBalances } from "../swapkit/SwapKitV2MoveAccounting";
+import { noteV2MovePaid, noteV2MoveStatus, restoreV2Move } from "../swapkit/SwapKitV2MoveStatus";
 import {
-  noteV2MovePaid,
-  noteV2MoveStatus,
-  restoreV2Move,
-} from "../swapkit/SwapKitV2MoveStatus";
-import {
+  ArkadeExchangeError,
   getArkadeExchangePayment,
   isArkadeExchangeTerminal,
 } from "./ArkadeExchangeClient";
@@ -21,19 +18,17 @@ import {
 const POLL_MS = 4_000;
 const active = new Map<string, Promise<void>>();
 
-const terminalStatus = (
-  status: string,
-): "COMPLETED" | "REFUNDED" | "FAILED" | null => {
+const terminalStatus = (status: string): "COMPLETED" | "REFUNDED" | "FAILED" | null => {
   if (status === "delivered") return "COMPLETED";
   if (status === "refunded") return "REFUNDED";
   if (status === "expired") return "FAILED";
   return null;
 };
 
-async function settle(
-  row: ArkadeExchangeStoredPayment,
-  status: string,
-): Promise<void> {
+const bridgeHasFunds = (status: string): boolean =>
+  status === "sending" || status === "delivered" || status === "refunded";
+
+async function settle(row: ArkadeExchangeStoredPayment, status: string): Promise<void> {
   const terminal = terminalStatus(status);
   if (!terminal) return;
   noteV2MoveStatus({
@@ -41,9 +36,7 @@ async function settle(
     status: terminal,
     from: row.from,
     to: row.to,
-    ...(terminal === "FAILED"
-      ? { failureReason: "The Arkade Exchange payment expired." }
-      : {}),
+    ...(terminal === "FAILED" ? { failureReason: "The Arkade Exchange payment expired." } : {}),
   });
   applyV2TerminalBalances(
     {
@@ -64,19 +57,19 @@ async function pollOnce(id: string): Promise<boolean> {
   if (!row) return true;
   try {
     const payment = await getArkadeExchangePayment(id);
-    await patchArkadeExchangePayment(id, { status: payment.status });
-    if (row.paid) noteV2MovePaid(id);
-    noteV2MoveStatus({
-      orderId: id,
-      status: payment.status,
-      from: row.from,
-      to: row.to,
-    });
+    const paid = row.paid || bridgeHasFunds(payment.status);
+    await patchArkadeExchangePayment(id, { status: payment.status, paid });
+    if (paid) noteV2MovePaid(id);
+    noteV2MoveStatus({ orderId: id, status: payment.status, from: row.from, to: row.to });
     if (isArkadeExchangeTerminal(payment.status)) {
-      await settle({ ...row, status: payment.status }, payment.status);
+      await settle({ ...row, paid, status: payment.status }, payment.status);
       return true;
     }
-  } catch {
+  } catch (error) {
+    if (error instanceof ArkadeExchangeError && error.status === 404) {
+      await settle({ ...row, status: "expired" }, "expired");
+      return true;
+    }
     // A transient read leaves the row in place for the next poll.
   }
   return false;

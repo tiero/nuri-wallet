@@ -180,7 +180,7 @@ export function useMoveSwap(options: {
         return;
       }
       setNoRoute(true);
-      setNoRouteReason(/minimum/i.test(message) ? message : null);
+      setNoRouteReason(message || null);
     } finally {
       setBusy(null);
     }

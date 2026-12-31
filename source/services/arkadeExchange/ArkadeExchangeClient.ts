@@ -60,7 +60,7 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
     response = await fetch(`${ARKADE_EXCHANGE_BASE_URL}${path}`, {
       ...init,
       headers: {
-        "content-type": "application/json",
+        ...(init?.body ? { "content-type": "application/json" } : {}),
         ...(init?.headers ?? {}),
       },
     });
@@ -106,13 +106,9 @@ export async function createArkadeExchangePayment(body: {
 export async function confirmArkadeExchangePayment(
   id: string,
 ): Promise<ArkadeExchangePayment> {
-  return request<ArkadeExchangePayment>(
-    `/v1/payments/${encodeURIComponent(id)}/confirm`,
-    {
-      method: "POST",
-      body: "{}",
-    },
-  );
+  return request<ArkadeExchangePayment>(`/v1/payments/${encodeURIComponent(id)}/confirm`, {
+    method: "POST",
+  });
 }
 
 export async function getArkadeExchangePayment(

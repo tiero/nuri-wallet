@@ -5,6 +5,11 @@ import { IS_MAINNET } from "./network";
 // recovery runs here; the app has no v1 client left.
 export const SWAPKIT_V2_MCP_URL = "https://swapkit.nuri.com/v2/mcp";
 
+// ── Arkade Exchange ─────────────────────────────────────────────────
+// Public Lightning ↔ Base USDC bridge. No API key. Bitcoin ↔ USDC_BASE
+// moves that the Lightning wallet can fund or receive go through this host.
+export const ARKADE_EXCHANGE_BASE_URL = "https://arkade.exchange";
+
 // ── Nuri Connect ────────────────────────────────────────────────────
 // connect.nuri.com owns every ceremony that needs the passkey outside the app
 // (Privy key backup, desktop approvals). The app only sends public data there

@@ -21,6 +21,7 @@ import { useArkadeReceiveUnlockMonitor } from "./screens/bitcoin/hooks/useArkade
 import { ARKADE_OPEN_UNLOCK_WALLET_EVENT } from "./services/arkade/ArkadeReceiveUnlockService";
 import { useNetworkStatus } from "./lib/useNetworkStatus";
 import { resumeSwapKitV2Orders } from "./services/swapkit/SwapKitV2PendingTracker";
+import { resumeArkadeExchangePayments } from "./services/arkadeExchange/ArkadeExchangeTracker";
 import { discardUnsignedV2CommitIntents } from "./services/swapkit/SwapKitV2OrderStore";
 import { observeAppViewportHeight } from "./lib/web/appViewportHeight";
 import { revealFocusedField } from "./lib/web/focusedFieldReveal";
@@ -627,7 +628,10 @@ function WalletApp() {
     // every real order.
     void discardUnsignedV2CommitIntents()
       .catch(() => {})
-      .finally(() => void resumeSwapKitV2Orders());
+      .finally(() => {
+        void resumeSwapKitV2Orders();
+        void resumeArkadeExchangePayments();
+      });
   }, [isSignedInWithPRF, isAppActive, biometricLockVisible]);
 
   // Rows an older version left in stores of removed features can never finish:

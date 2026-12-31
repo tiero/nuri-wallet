@@ -109,6 +109,7 @@ const SWAP_PROVIDER_LABELS: Record<string, string> = {
   satora: "Satora",
   oneclick: "1Click",
   "arkade-intents": "Arkade Intents",
+  "arkade-exchange": "Arkade Exchange",
 };
 
 /**
